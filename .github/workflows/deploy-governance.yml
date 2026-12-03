@@ -1,0 +1,68 @@
+name: Staging Validation & Production Release Gate
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-and-deploy-staging:
+    name: Build & Deploy to Staging
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install test dependencies
+        run: pip install -r requirements.txt
+
+      - name: Start FastAPI staging server
+        run: |
+          APP_ENV=staging uvicorn app.main:app --host 127.0.0.1 --port 8000 > /tmp/staging.log 2>&1 &
+          echo $! > /tmp/staging.pid
+          for i in $(seq 1 15); do
+            if curl -sf http://127.0.0.1:8000/health > /dev/null; then
+              echo "Staging server is live"
+              break
+            fi
+            sleep 1
+          done
+
+      - name: Run readiness probe & post-deployment smoke tests
+        env:
+          TARGET_URL: http://127.0.0.1:8000
+        run: python smoke_test.py
+
+      - name: Generate sample traffic for observability verification
+        run: |
+          for i in $(seq 1 25); do
+            curl -sf "http://127.0.0.1:8000/work?delay_ms=40" > /dev/null
+          done
+          curl -sf http://127.0.0.1:8000/metrics | grep -E "http_requests_total|app_work_duration_seconds" | head -n 15
+
+      - name: Stop temporary staging process
+        if: always()
+        run: |
+          if [ -f /tmp/staging.pid ]; then
+            kill "$(cat /tmp/staging.pid)" || true
+          fi
+
+  approve-and-promote-production:
+    name: Promote to Production (Requires Approval)
+    runs-on: ubuntu-latest
+    needs: build-and-deploy-staging
+    environment: production
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Record approved production promotion
+        run: |
+          echo "Staging validation passed on commit ${{ github.sha }}."
+          echo "Production promotion approved and executed at $(date -u +%Y-%m-%dT%H:%M:%SZ)."
